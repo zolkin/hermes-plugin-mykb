@@ -1,9 +1,14 @@
 """mykb — personal kanban slash command.
 
 /mykb ls                     board snapshot as text + clickable ::preview widget
+/mykb ls --html              widget only
 /mykb show <task-id>         card detail like `hermes kanban show`
 /mykb att <task-id> [n|name] print an attachment (1-based index or filename substring)
 /mykb help                   usage
+
+The widget is SELF-RENDERING: card detail (body/result/comments/events/links) and the full
+text of attachments are embedded in the snapshot at build time, so expanding a card or
+reading a report is pure client-side — no agent turn, no network, no auth.
 
 Registered with busy_policy="dispatch" so it runs locally while an agent turn is
 in flight — no model call, no interruption. Direct CLI fallback:
@@ -19,6 +24,7 @@ from pathlib import Path
 STATUS_ORDER = ["triage", "todo", "ready", "review", "running", "blocked", "scheduled", "done"]
 # Web board link shown in output — set MYKB_WEB (e.g. https://<host>:8444/#/kanban) to enable.
 BOARD_WEB = os.environ.get("MYKB_WEB", "").strip()
+ATT_EMBED_MAX = 200_000
 
 
 def _home() -> Path:
@@ -58,16 +64,47 @@ def _load(con):
     tasks = [dict(r) for r in con.execute(
         "select id,title,status,priority,assignee,tenant,created_at,completed_at,result,body "
         "from tasks order by priority desc, created_at desc")]
-    atts = {}
-    for r in con.execute("select task_id, filename, stored_path from task_attachments order by id"):
-        atts.setdefault(r["task_id"], []).append(dict(r))
+    files = {}
+    for a in con.execute("select task_id, filename, stored_path from task_attachments order by id"):
+        p = Path(a["stored_path"])
+        txt = ""
+        try:
+            if p.is_file() and p.stat().st_size < ATT_EMBED_MAX:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            else:
+                txt = "(not embedded — use /mykb att)"
+        except Exception:
+            txt = "(unreadable — use /mykb att)"
+        files.setdefault(a["task_id"], []).append({"f": a["filename"], "t": txt})
     order = list(STATUS_ORDER)
     for s in sorted({t["status"] for t in tasks} - set(order)):
         order.insert(order.index("done"), s)
-    return tasks, atts, order
+    return tasks, files, order
 
 
-def _board_text(tasks, atts, limit_done=6):
+def _detail(con, tasks, files):
+    det = {}
+    for t in tasks:
+        tid = t["id"]
+        r = con.execute("select body, result, assignee from tasks where id=?", (tid,)).fetchone()
+        det[tid] = {
+            "body": ((r["body"] or "") if r else "").replace("\\n", "\n"),
+            "result": (r["result"] or "") if r else "",
+            "assignee": (r["assignee"] or "") if r else "",
+            "comments": [{"a": c["author"], "ts": c["created_at"], "b": c["body"]} for c in con.execute(
+                "select author, body, created_at from task_comments where task_id=? order by created_at", (tid,))],
+            "events": [{"k": e["kind"], "ts": e["created_at"], "p": str(e["payload"])[:200]} for e in con.execute(
+                "select kind, payload, created_at from task_events where task_id=? order by id desc limit 8", (tid,))][::-1],
+            "parents": [x["parent_id"] for x in con.execute(
+                "select parent_id from task_links where child_id=?", (tid,))],
+            "children": [x["child_id"] for x in con.execute(
+                "select child_id from task_links where parent_id=?", (tid,))],
+            "files": files.get(tid, []),
+        }
+    return det
+
+
+def _board_text(tasks, files, limit_done=6):
     lines = []
     by = {}
     for t in tasks:
@@ -83,7 +120,7 @@ def _board_text(tasks, atts, limit_done=6):
         lines.append(f"\n{icons.get(s, '•')} {s.upper()} ({len(arr)})")
         show = arr if s != "done" else arr[:limit_done]
         for t in show:
-            mark = f" · 📄{len(atts[t['id']])}" if t["id"] in atts else ""
+            mark = f" · 📄{len(files[t['id']])}" if t["id"] in files else ""
             pr = f"p{t['priority']} " if t.get("priority") else ""
             lines.append(f"  /mykb show {t['id']}   {pr}{t['title']}{mark}")
         if s == "done" and len(arr) > limit_done:
@@ -146,48 +183,123 @@ def _att(con, tid, sel):
     return f"📄 {tid} · {pick['filename']}\n```\n{text}\n```"
 
 
+# Template rules (learned the hard way, keep them): raw string so JS escapes reach JS intact;
+# data via json.dumps token substitution only (never %-format — CSS %-sequences crash it); file
+# content rendered strictly via createElement/textContent (no innerHTML for bodies); ONE
+# module-scope openId so exactly one card is expanded; unknown statuses auto-inserted before
+# 'done' or those cards vanish; no lone \udXXX escapes — emoji via CSS content:'\1F4C4'.
 WIDGET = r"""<style>
 .kb{font-family:var(--font-family,ui-sans-serif);color:var(--foreground);padding:4px 0}
 .kb .stats{font-size:13px;color:var(--muted-foreground);margin:0 0 10px}
 .kb .stats a{color:var(--accent);text-decoration:none;margin-left:8px}
-.kb .board{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:start}
+.kb .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted-foreground);margin-bottom:10px}
+.kb .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}
+.kb .board{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;align-items:start}
 .kb .col h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted-foreground);margin:0 0 6px}
 .kb .card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:6px;font-size:13px;cursor:pointer}
 .kb .card:hover{border-color:var(--accent)}
-.kb .tid{font-size:10px;color:var(--muted-foreground);margin-top:3px}
-.kb .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;background:#888}
-.kb .rep{font-size:11px;color:var(--accent);border:1px solid var(--border);border-radius:5px;padding:2px 6px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.kb .card .tid{font-size:10px;color:var(--muted-foreground);margin-top:3px}
+.kb .chip{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
+.kb .reps{margin-top:5px;display:flex;flex-direction:column;gap:3px}
+.kb .rep{font-size:11px;color:var(--accent);border:1px solid var(--border);border-radius:5px;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 .kb .rep::before{content:'\1F4C4 '}
-.kb .done .card{opacity:.55;font-size:12px}
+.kb .done .card{opacity:.6;font-size:12px}
+.kb .detail{margin-top:6px;font-size:12px;border-top:1px dashed var(--border);padding-top:6px}
+.kb .detail .meta{color:var(--muted-foreground);font-size:11px;margin-bottom:4px}
+.kb .detail .body,.kb .detail .cmt{white-space:pre-wrap;word-break:break-word;margin:4px 0;line-height:1.45}
+.kb .detail .cmt{border-left:2px solid var(--border);padding-left:8px}
+.kb .detail .who{font-size:10px;color:var(--muted-foreground)}
+.kb .file{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:8px;max-height:420px;overflow:auto;margin-top:6px}
+.kb .file h1,.kb .file h2,.kb .file h3{font-size:13px;margin:8px 0 4px}
+.kb .file pre{margin:4px 0;white-space:pre-wrap;word-break:break-word}
+.kb .ev{font-size:10px;color:var(--muted-foreground);font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kb .showall{font-size:11px;color:var(--muted-foreground);margin-top:4px;cursor:pointer;text-decoration:underline}
 </style>
-<div class="kb"><div class="stats" id="stats"></div><div class="board" id="board"></div></div>
+<div class="kb"><div class="stats" id="stats"></div><div class="legend" id="legend"></div><div class="board" id="board"></div></div>
 <script>
-const DATA=__DATA__, ORDER=__ORDER__, A=__ATT__, WEB=__WEB__;
-const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
-const by={};DATA.forEach(t=>{(by[t.status]=by[t.status]||[]).push(t)});
+const DATA=__DATA__, PALETTE=__PALETTE__, ORDER=__ORDER__, DET=__DET__, WEB=__WEB__;
+const el=(t,c,tx)=>{const e=document.createElement(t);if(c)e.className=c;if(tx!=null)e.textContent=tx;return e};
+function fmtTs(ts){try{return new Date(ts<1e12?ts*1000:ts).toISOString().slice(0,16).replace('T',' ')}catch(e){return ts}}
+function renderMd(box,txt){
+  const lines=txt.split('\n');let inCode=false,pre=null;
+  for(const ln of lines){
+    if(ln.trim().startsWith('```')){if(inCode){pre=null;inCode=false}else{pre=el('pre');box.appendChild(pre);inCode=true}continue}
+    if(inCode&&pre){pre.textContent+=ln+'\n';continue}
+    let m;
+    if(m=ln.match(/^(#{1,4})\s+(.*)/)){box.appendChild(el('h'+Math.min(m[1].length+1,4),null,m[2]));continue}
+    if(m=ln.match(/^\s*[-*]\s+(.*)/)){box.appendChild(el('li',null,m[1]));continue}
+    if(m=ln.match(/^\s*(\d+)\.\s+(.*)/)){box.appendChild(el('li',null,m[1]+'. '+m[2]));continue}
+    const p=el('pre',null,ln||'\u00A0');p.style.margin='2px 0';p.style.whiteSpace='pre-wrap';box.appendChild(p);
+  }
+}
+function buildDetail(card,t){
+  const d=DET[t.id];if(!d)return;
+  const box=el('div','detail');
+  box.appendChild(el('div','meta',t.status+(t.priority?' \u00b7 p'+t.priority:'')+(d.assignee?' \u00b7 '+d.assignee:'')));
+  if(d.result){const r=el('div','body');r.appendChild(el('b',null,'Result: '));r.appendChild(document.createTextNode(d.result));box.appendChild(r)}
+  if(d.body){box.appendChild(el('div','body',d.body))}
+  if(d.parents.length||d.children.length)box.appendChild(el('div','meta',(d.parents.length?'parents: '+d.parents.join(', '):'')+(d.parents.length&&d.children.length?' \u00b7 ':'')+(d.children.length?'children: '+d.children.join(', '):'')));
+  for(const c of d.comments){const cm=el('div','cmt');cm.appendChild(el('div','who',c.a+' \u00b7 '+fmtTs(c.ts)));cm.appendChild(el('div',null,c.b));box.appendChild(cm)}
+  const evWrap=el('div');
+  const evLine=e=>el('div','ev',fmtTs(e.ts)+' '+e.k+' '+e.p);
+  d.events.slice(-4).forEach(e=>evWrap.appendChild(evLine(e)));
+  if(d.events.length>4){const sa=el('div','showall','show '+d.events.length+' events');let open=false;sa.onclick=ev=>{ev.stopPropagation();evWrap.innerHTML='';(open?d.events.slice(-4):d.events).forEach(e=>evWrap.appendChild(evLine(e)));sa.textContent=open?('show '+d.events.length+' events'):'fewer events';open=!open}}
+  box.appendChild(evWrap);
+  d.files.forEach((f,i)=>{
+    const chip=el('div','rep',f.f);
+    chip.onclick=ev=>{ev.stopPropagation();
+      const old=box.querySelector('.file[data-i="'+i+'"]');if(old){old.remove();return}
+      const v=el('div','file');v.dataset.i=i;
+      if(/\.(md|markdown)$/i.test(f.f))renderMd(v,f.t);else v.appendChild(el('pre',null,f.t||'(empty or binary)'));
+      box.appendChild(v);
+    };
+    box.appendChild(chip);
+  });
+  box.onclick=ev=>ev.stopPropagation();
+  card.appendChild(box);
+}
+const byStatus={};DATA.forEach(t=>{(byStatus[t.status]=byStatus[t.status]||[]).push(t)});
+const doneC=(byStatus.done||[]).sort((a,b)=>(b.completed_at||0)-(a.completed_at||0));
 const st=document.getElementById('stats');
-st.appendChild(document.createTextNode(`${DATA.length} cards — click a card for /mykb show, a doc for /mykb att (snapshot — rerun /mykb ls to refresh)`));
-if(WEB){const a=document.createElement('a');a.href=WEB;a.target='_blank';a.rel='noopener';a.textContent='web board ↗';st.appendChild(a)}
+st.appendChild(document.createTextNode(`${DATA.length} cards \u2014 ${(byStatus.ready||[]).length} ready \u00b7 ${(byStatus.done||[]).length} done \u00b7 ${(byStatus.blocked||[]).length} blocked \u2014 click a card to expand, a doc to read (snapshot; /mykb ls refreshes)`));
+if(WEB){const a=document.createElement('a');a.href=WEB;a.target='_blank';a.rel='noopener';a.textContent='web board \u2197';st.appendChild(a)}
+const tenants=[...new Set(DATA.map(t=>t.tenant||''))];
+document.getElementById('legend').innerHTML=tenants.map(x=>`<span><span class="dot" style="background:${PALETTE[x]||'#888'}"></span>${x||'\u2014'}</span>`).join('');
 const board=document.getElementById('board');
-ORDER.forEach(s=>{const arr=by[s];if(!arr||!arr.length)return;
-  if(s==='done')arr.sort((x,y)=>(y.completed_at||0)-(x.completed_at||0));
-  const col=el('div','col'+(s==='done'?' done':''));col.appendChild(el('h3',null,`${s} (${arr.length})`));
-  arr.forEach(t=>{const c=el('div','card');const row=el('div');const d=el('span','dot');row.appendChild(d);row.appendChild(document.createTextNode(t.title));c.appendChild(row);
-  c.appendChild(el('div','tid',t.id+(t.priority?' · p'+t.priority:'')));
-  c.setAttribute('data-hermes-send','/mykb show '+t.id);
-  (A[t.id]||[]).forEach((f,i)=>{const chip=el('div','rep',f);chip.setAttribute('data-hermes-send','/mykb att '+t.id+' '+(i+1));chip.onclick=e=>{e.stopPropagation();window.hermes&&window.hermes.send&&window.hermes.send('/mykb att '+t.id+' '+(i+1))};c.appendChild(chip)});
-  col.appendChild(c)});
-  board.appendChild(col)});
+let openId=null;
+ORDER.forEach(s=>{
+  const arr=(s==='done'?doneC:(byStatus[s]||[]).slice().sort((x,y)=>(y.priority||0)-(x.priority||0)));
+  if(!arr.length)return;
+  const col=el('div','col'+(s==='done'?' done':''));
+  col.appendChild(el('h3',null,`${s} (${arr.length})`));
+  arr.forEach(t=>{
+    const card=el('div','card');
+    const row=el('div');const chip=el('span','chip');chip.style.background=PALETTE[t.tenant||'']||'#888';row.appendChild(chip);row.appendChild(document.createTextNode(t.title));card.appendChild(row);
+    card.appendChild(el('div','tid',t.id+(t.priority?' \u00b7 p'+t.priority:'')));
+    const names=(DET[t.id]&&DET[t.id].files||[]).map(f=>f.f);
+    if(names.length){const rp=el('div','reps');names.forEach(n=>rp.appendChild(el('div','rep',n)));card.appendChild(rp)}
+    card.onclick=()=>{
+      board.querySelectorAll('.detail').forEach(d=>d.remove());
+      const was=(openId===t.id); openId=null;
+      if(was)return;
+      openId=t.id; buildDetail(card,t);
+    };
+    col.appendChild(card);
+  });
+  board.appendChild(col);
+});
 </script>"""
 
 
-def _widget(tasks, atts, order):
-    slim = [{"id": t["id"], "title": t["title"], "status": t["status"],
+def _widget(tasks, files, order, det):
+    slim = [{"id": t["id"], "title": t["title"], "status": t["status"], "tenant": t.get("tenant") or "",
              "priority": t.get("priority"), "completed_at": t.get("completed_at")} for t in tasks]
-    names = {tid: [a["filename"] for a in arr] for tid, arr in atts.items()}
+    palette = {"turnstone": "#e0a458", "hermes": "#7aa2f7", "model": "#9ece6a", "obs": "#bb9af7",
+               "team": "#f7768e", "": ""}
     html = (WIDGET.replace("__DATA__", json.dumps(slim))
+                  .replace("__PALETTE__", json.dumps(palette))
                   .replace("__ORDER__", json.dumps(order))
-                  .replace("__A__", json.dumps(names))
+                  .replace("__DET__", json.dumps(det))
                   .replace("__WEB__", json.dumps(BOARD_WEB)))
     outdir = _home() / "cache" / "scratch"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -205,12 +317,11 @@ def _handle(raw_args: str) -> str:
             if sub in ("help", "-h", "--help"):
                 return (__doc__ or "").strip()
             if sub == "ls":
-                tasks, atts, order = _load(con)
+                tasks, files, order = _load(con)
+                p = _widget(tasks, files, order, _detail(con, tasks, files))
                 if "--html" in args[1:]:
-                    p = _widget(tasks, atts, order)
                     return f'::preview{{file="{p}"}}'
-                p = _widget(tasks, atts, order)
-                return _board_text(tasks, atts) + f'\n::preview{{file="{p}"}}'
+                return _board_text(tasks, files) + f'\n::preview{{file="{p}"}}'
             if len(args) < 2:
                 return "usage: /mykb ls | show <task-id> | att <task-id> [n|name]"
             if sub == "show":
@@ -228,7 +339,7 @@ def register(ctx) -> None:
     ctx.register_command(
         "mykb",
         handler=_handle,
-        description="Personal kanban: /mykb ls (board), /mykb show <id>, /mykb att <id> [n].",
+        description="Personal kanban: /mykb ls (board + widget), /mykb show <id>, /mykb att <id> [n].",
         args_hint="[ls | show <id> | att <id> [n|name]]",
         busy_policy="dispatch",
     )
