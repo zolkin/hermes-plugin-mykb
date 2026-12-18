@@ -15,13 +15,19 @@ The running gateway hot-reloads plugins; `/mykb ls` should work immediately.
 
 | Command | What it does |
 |---|---|
-| `/mykb ls` | Board snapshot grouped by status (priorities, attachment counts) + an inline clickable widget (`::preview`) on surfaces that render it |
-| `/mykb ls --html` | Widget only |
+| `/mykb ls` | Board snapshot grouped by status (priorities, attachment counts) + the widget: inline `::preview` on the desktop app, a served-page link on PWA/mobile (see `/widget` below) |
+| `/mykb ls --html` | Widget only (same surface logic) |
 | `/mykb show <task-id>` | Card detail: status, body, result, comments, attachment list |
 | `/mykb att <task-id> [n\|name]` | Print an attachment (1-based index or filename substring) |
 | `/mykb help` | Usage |
 
-In the widget, clicking a card sends `/mykb show <id>` and clicking a 📄 chip sends `/mykb att <id> <n>` — board browsing never leaves the chat.
+The widget is **self-rendering**: card details (result, body, comments, event log, parent/child links) and the full text of every attachment (<200 KB each) are embedded in the snapshot when it is built, so expanding a card or reading a report is pure client-side — no further commands, no agent turn.
+
+## HTTP route
+
+The plugin ships a backend mounted at `/api/plugins/mykb/` (gateway session-auth, like the rest of the webapp API):
+
+- `GET /api/plugins/mykb/widget` — regenerates and serves the widget as a standalone dark-themed page. This is what non-desktop surfaces link to, since the `::preview` directive only renders inside the desktop chat frame.
 
 ## Configuration
 
@@ -29,8 +35,9 @@ Environment variables (e.g. in `~/.hermes/.env`):
 
 | Var | Purpose |
 |---|---|
-| `MYKB_WEB` | Web board link appended to `/mykb ls` (e.g. `https://<your-gateway-host>:8444/#/kanban`). Omitted when unset. |
+| `MYKB_WEB` | Your webapp origin used two ways: the "web board ↗" link appended to `/mykb ls` (e.g. `https://<host>:8444/#/kanban`) and, on non-desktop surfaces, the served-widget URL derived from it (`https://<host>:8444/api/plugins/mykb/widget`). Widget features degrade gracefully when unset. |
 | `MYKB_BOARD` | Board slug when you have more than one board under `~/.hermes/kanban/boards/`. Default: most recently active. |
+
 
 ## How it works
 

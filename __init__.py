@@ -16,6 +16,7 @@ in flight — no model call, no interruption. Direct CLI fallback:
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -25,6 +26,13 @@ STATUS_ORDER = ["triage", "todo", "ready", "review", "running", "blocked", "sche
 # Web board link shown in output — set MYKB_WEB (e.g. https://<host>:8444/#/kanban) to enable.
 BOARD_WEB = os.environ.get("MYKB_WEB", "").strip()
 ATT_EMBED_MAX = 200_000
+
+
+def _j(obj) -> str:
+    """json.dumps hardened for <script> embedding: '</' cannot terminate a script tag once
+    the slash is escaped, and '<\\u0021--' neutralizes HTML-comment sequences. Values are
+    unchanged when JS parses the literals, so textContent renders the original text."""
+    return json.dumps(obj).replace("</", "<\\/").replace("<!--", "<\\u0021--")
 
 
 def _home() -> Path:
@@ -189,31 +197,31 @@ def _att(con, tid, sel):
 # module-scope openId so exactly one card is expanded; unknown statuses auto-inserted before
 # 'done' or those cards vanish; no lone \udXXX escapes — emoji via CSS content:'\1F4C4'.
 WIDGET = r"""<style>
-.kb{font-family:var(--font-family,ui-sans-serif);color:var(--foreground);padding:4px 0}
-.kb .stats{font-size:13px;color:var(--muted-foreground);margin:0 0 10px}
-.kb .stats a{color:var(--accent);text-decoration:none;margin-left:8px}
-.kb .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted-foreground);margin-bottom:10px}
+.kb{font-family:var(--font-family,ui-sans-serif);color:var(--foreground,#e8e8ee);padding:4px 0}
+.kb .stats{font-size:13px;color:var(--muted-foreground,#9a9aa8);margin:0 0 10px}
+.kb .stats a{color:var(--accent,#7aa2f7);text-decoration:none;margin-left:8px}
+.kb .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted-foreground,#9a9aa8);margin-bottom:10px}
 .kb .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px}
 .kb .board{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;align-items:start}
-.kb .col h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted-foreground);margin:0 0 6px}
-.kb .card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:6px;font-size:13px;cursor:pointer}
-.kb .card:hover{border-color:var(--accent)}
-.kb .card .tid{font-size:10px;color:var(--muted-foreground);margin-top:3px}
+.kb .col h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted-foreground,#9a9aa8);margin:0 0 6px}
+.kb .card{background:var(--card,#1b1b22);border:1px solid var(--border,#3a3a44);border-radius:8px;padding:8px 10px;margin-bottom:6px;font-size:13px;cursor:pointer}
+.kb .card:hover{border-color:var(--accent,#7aa2f7)}
+.kb .card .tid{font-size:10px;color:var(--muted-foreground,#9a9aa8);margin-top:3px}
 .kb .chip{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px}
 .kb .reps{margin-top:5px;display:flex;flex-direction:column;gap:3px}
-.kb .rep{font-size:11px;color:var(--accent);border:1px solid var(--border);border-radius:5px;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.kb .rep{font-size:11px;color:var(--accent,#7aa2f7);border:1px solid var(--border,#3a3a44);border-radius:5px;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 .kb .rep::before{content:'\1F4C4 '}
 .kb .done .card{opacity:.6;font-size:12px}
-.kb .detail{margin-top:6px;font-size:12px;border-top:1px dashed var(--border);padding-top:6px}
-.kb .detail .meta{color:var(--muted-foreground);font-size:11px;margin-bottom:4px}
+.kb .detail{margin-top:6px;font-size:12px;border-top:1px dashed var(--border,#3a3a44);padding-top:6px}
+.kb .detail .meta{color:var(--muted-foreground,#9a9aa8);font-size:11px;margin-bottom:4px}
 .kb .detail .body,.kb .detail .cmt{white-space:pre-wrap;word-break:break-word;margin:4px 0;line-height:1.45}
-.kb .detail .cmt{border-left:2px solid var(--border);padding-left:8px}
-.kb .detail .who{font-size:10px;color:var(--muted-foreground)}
-.kb .file{background:var(--card);border:1px solid var(--border);border-radius:6px;padding:8px;max-height:420px;overflow:auto;margin-top:6px}
+.kb .detail .cmt{border-left:2px solid var(--border,#3a3a44);padding-left:8px}
+.kb .detail .who{font-size:10px;color:var(--muted-foreground,#9a9aa8)}
+.kb .file{background:var(--card,#1b1b22);border:1px solid var(--border,#3a3a44);border-radius:6px;padding:8px;max-height:420px;overflow:auto;margin-top:6px}
 .kb .file h1,.kb .file h2,.kb .file h3{font-size:13px;margin:8px 0 4px}
 .kb .file pre{margin:4px 0;white-space:pre-wrap;word-break:break-word}
-.kb .ev{font-size:10px;color:var(--muted-foreground);font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kb .showall{font-size:11px;color:var(--muted-foreground);margin-top:4px;cursor:pointer;text-decoration:underline}
+.kb .ev{font-size:10px;color:var(--muted-foreground,#9a9aa8);font-family:monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kb .showall{font-size:11px;color:var(--muted-foreground,#9a9aa8);margin-top:4px;cursor:pointer;text-decoration:underline}
 </style>
 <div class="kb"><div class="stats" id="stats"></div><div class="legend" id="legend"></div><div class="board" id="board"></div></div>
 <script>
@@ -264,7 +272,8 @@ const st=document.getElementById('stats');
 st.appendChild(document.createTextNode(`${DATA.length} cards \u2014 ${(byStatus.ready||[]).length} ready \u00b7 ${(byStatus.done||[]).length} done \u00b7 ${(byStatus.blocked||[]).length} blocked \u2014 click a card to expand, a doc to read (snapshot; /mykb ls refreshes)`));
 if(WEB){const a=document.createElement('a');a.href=WEB;a.target='_blank';a.rel='noopener';a.textContent='web board \u2197';st.appendChild(a)}
 const tenants=[...new Set(DATA.map(t=>t.tenant||''))];
-document.getElementById('legend').innerHTML=tenants.map(x=>`<span><span class="dot" style="background:${PALETTE[x]||'#888'}"></span>${x||'\u2014'}</span>`).join('');
+const lg=document.getElementById('legend');
+tenants.forEach(x=>{const s=el('span');const d=el('span','dot');d.style.background=(Object.hasOwn(PALETTE,x)?PALETTE[x]:'#888');s.appendChild(d);s.appendChild(document.createTextNode(x||'\u2014'));lg.appendChild(s)});
 const board=document.getElementById('board');
 let openId=null;
 ORDER.forEach(s=>{
@@ -291,16 +300,29 @@ ORDER.forEach(s=>{
 </script>"""
 
 
-def _widget(tasks, files, order, det):
+def _widget_html(tasks, files, order, det, standalone=False):
     slim = [{"id": t["id"], "title": t["title"], "status": t["status"], "tenant": t.get("tenant") or "",
              "priority": t.get("priority"), "completed_at": t.get("completed_at")} for t in tasks]
     palette = {"turnstone": "#e0a458", "hermes": "#7aa2f7", "model": "#9ece6a", "obs": "#bb9af7",
                "team": "#f7768e", "": ""}
-    html = (WIDGET.replace("__DATA__", json.dumps(slim))
-                  .replace("__PALETTE__", json.dumps(palette))
-                  .replace("__ORDER__", json.dumps(order))
-                  .replace("__DET__", json.dumps(det))
-                  .replace("__WEB__", json.dumps(BOARD_WEB)))
+    # ONE re.sub pass with a callable: sequential str.replace chains would let board data
+    # containing a later placeholder token (e.g. a card titled "__DET__") get substituted
+    # again into the embedded JS; re.sub with a function never re-scans substituted text.
+    payloads = {"DATA": _j(slim), "PALETTE": _j(palette), "ORDER": _j(order),
+                "DET": _j(det), "WEB": _j(_safe_web())}
+    html = re.sub(r"__(DATA|PALETTE|ORDER|DET|WEB)__", lambda mm: payloads[mm.group(1)], WIDGET)
+    if standalone:
+        html = ("<!doctype html><html><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>mykb board</title>"
+                "<style>html,body{margin:0;background:#111116;color:#e8e8ee}"
+                "body{padding:14px;font-family:ui-sans-serif,system-ui}</style>"
+                "</head><body>" + html + "</body></html>")
+    return html
+
+
+def _widget(tasks, files, order, det, standalone=False):
+    html = _widget_html(tasks, files, order, det, standalone=standalone)
     outdir = _home() / "cache" / "scratch"
     outdir.mkdir(parents=True, exist_ok=True)
     path = outdir / f"mykb-board-{int(time.time())}.html"
@@ -308,7 +330,31 @@ def _widget(tasks, files, order, det):
     return str(path)
 
 
-def _handle(raw_args: str) -> str:
+def _safe_web():
+    """Owner-configured board link, accepted only with an http(s) scheme (defense-in-depth
+    against a javascript:/data: value landing in an <a href>)."""
+    w = BOARD_WEB
+    return w if w.startswith(("http://", "https://")) else ""
+
+
+def _widget_url():
+    """Served-widget URL on the gateway origin (derived from MYKB_WEB), for surfaces that
+    cannot render the desktop-only ::preview directive (PWA/mobile/CLI)."""
+    w = _safe_web()
+    if not w:
+        return ""
+    try:
+        from urllib.parse import urlsplit
+        s = urlsplit(w)
+        if s.scheme in ("http", "https") and s.netloc:
+            base = s.path.rstrip("/")  # keep a subpath prefix if the gateway is hosted under one
+            return "%s://%s%s/api/plugins/mykb/widget" % (s.scheme, s.netloc, base)
+    except Exception:
+        pass
+    return ""
+
+
+def _handle(raw_args: str, platform: str = "") -> str:
     args = (raw_args or "").split()
     sub = args[0].lower() if args else "ls"
     try:
@@ -318,10 +364,21 @@ def _handle(raw_args: str) -> str:
                 return (__doc__ or "").strip()
             if sub == "ls":
                 tasks, files, order = _load(con)
-                p = _widget(tasks, files, order, _detail(con, tasks, files))
-                if "--html" in args[1:]:
-                    return f'::preview{{file="{p}"}}'
-                return _board_text(tasks, files) + f'\n::preview{{file="{p}"}}'
+                html_only = "--html" in args[1:]
+                # ::preview renders ONLY in the desktop chat frame; other surfaces (PWA/mobile,
+                # CLI) get the served-widget link when MYKB_WEB is set, else plain text.
+                url = _widget_url()
+                if platform == "desktop":
+                    p = _widget(tasks, files, order, _detail(con, tasks, files))
+                    widget_line = f'::preview{{file="{p}"}}'
+                elif url:
+                    widget_line = "board widget: " + url
+                else:
+                    widget_line = ""
+                if html_only:
+                    return widget_line or "mykb: no widget for this surface (set MYKB_WEB for a served page)"
+                extra = widget_line or "widget: desktop app only, or set MYKB_WEB for a served page"
+                return _board_text(tasks, files) + "\n" + extra
             if len(args) < 2:
                 return "usage: /mykb ls | show <task-id> | att <task-id> [n|name]"
             if sub == "show":
