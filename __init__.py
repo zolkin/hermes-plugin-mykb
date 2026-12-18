@@ -373,6 +373,21 @@ def _handle(raw_args: str, platform: str = "") -> str:
                     widget_line = f'::preview{{file="{p}"}}'
                 elif url:
                     widget_line = "board widget: " + url
+                    # Command-panel output renders as plain text (links not clickable in the
+                    # PWA panel), so also post the link as a markdown chat message. Angle-
+                    # bracket the destination so parens/spaces in MYKB_WEB can't break the
+                    # link syntax. post_message resolves the conversation from the dispatcher-
+                    # bound contextvars at call time (NOT from ctx state) — keep that property
+                    # if this module-global is ever refactored.
+                    if _CTX is not None:
+                        try:
+                            res = _CTX.post_message("\U0001f4ca Board widget: [open the kanban board](<%s>)" % url)
+                            result = getattr(res, "result", res)
+                            if isinstance(result, dict) and result.get("ok") is False:
+                                import logging
+                                logging.getLogger(__name__).debug("mykb: widget-link message not delivered: %s", result.get("error"))
+                        except Exception:
+                            pass
                 else:
                     widget_line = ""
                 if html_only:
@@ -392,7 +407,12 @@ def _handle(raw_args: str, platform: str = "") -> str:
         return f"mykb: error: {e}"
 
 
+_CTX = None  # PluginContext captured at register(); used to post markdown chat messages
+
+
 def register(ctx) -> None:
+    global _CTX
+    _CTX = ctx
     ctx.register_command(
         "mykb",
         handler=_handle,
