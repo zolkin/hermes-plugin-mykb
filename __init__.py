@@ -112,7 +112,7 @@ def _detail(con, tasks, files):
     return det
 
 
-def _board_text(tasks, files, limit_done=6):
+def _board_text(tasks, files, limit_done=6, link_base=""):
     lines = []
     by = {}
     for t in tasks:
@@ -130,7 +130,12 @@ def _board_text(tasks, files, limit_done=6):
         for t in show:
             mark = f" · 📄{len(files[t['id']])}" if t["id"] in files else ""
             pr = f"p{t['priority']} " if t.get("priority") else ""
-            lines.append(f"  /mykb show {t['id']}   {pr}{t['title']}{mark}")
+            show_cmd = f"/mykb show {t['id']}"
+            if link_base:
+                # surfaces whose text renders markdown: tapping opens the served widget with
+                # this card expanded (hash nav) instead of needing the slash command
+                show_cmd = f"[/mykb show {t['id']}](<{link_base}#{t['id']}>)"
+            lines.append(f"  {show_cmd}   {pr}{t['title']}{mark}")
         if s == "done" and len(arr) > limit_done:
             lines.append(f"  … {len(arr) - limit_done} more done")
     if BOARD_WEB:
@@ -273,7 +278,7 @@ st.appendChild(document.createTextNode(`${DATA.length} cards \u2014 ${(byStatus.
 if(WEB){const a=document.createElement('a');a.href=WEB;a.target='_blank';a.rel='noopener';a.textContent='web board \u2197';st.appendChild(a)}
 const tenants=[...new Set(DATA.map(t=>t.tenant||''))];
 const lg=document.getElementById('legend');
-tenants.forEach(x=>{const s=el('span');const d=el('span','dot');d.style.background=(Object.hasOwn(PALETTE,x)?PALETTE[x]:'#888');s.appendChild(d);s.appendChild(document.createTextNode(x||'\u2014'));lg.appendChild(s)});
+tenants.forEach(x=>{const s=el('span');const d=el('span','dot');d.style.background=(Object.hasOwn(PALETTE,x)&&PALETTE[x]?PALETTE[x]:'#888');s.appendChild(d);s.appendChild(document.createTextNode(x||'\u2014'));lg.appendChild(s)});
 const board=document.getElementById('board');
 let openId=null;
 ORDER.forEach(s=>{
@@ -282,8 +287,8 @@ ORDER.forEach(s=>{
   const col=el('div','col'+(s==='done'?' done':''));
   col.appendChild(el('h3',null,`${s} (${arr.length})`));
   arr.forEach(t=>{
-    const card=el('div','card');
-    const row=el('div');const chip=el('span','chip');chip.style.background=PALETTE[t.tenant||'']||'#888';row.appendChild(chip);row.appendChild(document.createTextNode(t.title));card.appendChild(row);
+    const card=el('div','card');card.dataset.id=t.id;
+    const row=el('div');const chip=el('span','chip');chip.style.background=(Object.hasOwn(PALETTE,t.tenant||'')&&PALETTE[t.tenant||'']?PALETTE[t.tenant||'']:'#888');row.appendChild(chip);row.appendChild(document.createTextNode(t.title));card.appendChild(row);
     card.appendChild(el('div','tid',t.id+(t.priority?' \u00b7 p'+t.priority:'')));
     const names=(DET[t.id]&&DET[t.id].files||[]).map(f=>f.f);
     if(names.length){const rp=el('div','reps');names.forEach(n=>rp.appendChild(el('div','rep',n)));card.appendChild(rp)}
@@ -297,6 +302,18 @@ ORDER.forEach(s=>{
   });
   board.appendChild(col);
 });
+function hashNav(){
+  const id=(location.hash||'').slice(1);
+  if(!id||!DATA.some(t=>t.id===id))return;   // strict membership gate — the real protection
+  // charset filter below is redundant after that gate; keep both — do NOT "simplify" the gate away
+  const sel='.card[data-id="'+id.replace(/[^A-Za-z0-9_\-]/g,'')+'"]';
+  const c=board.querySelector(sel);
+  if(!c)return;
+  board.querySelectorAll('.detail').forEach(d=>d.remove());openId=null;
+  c.scrollIntoView({block:'center'});c.click();
+}
+hashNav();
+window.addEventListener('hashchange',hashNav);
 </script>"""
 
 
@@ -354,7 +371,7 @@ def _widget_url():
     return ""
 
 
-def _handle(raw_args: str, platform: str = "", session_key: str = "") -> str:
+def _handle(raw_args: str, platform: str = "") -> str:
     args = (raw_args or "").split()
     sub = args[0].lower() if args else "ls"
     try:
@@ -373,18 +390,15 @@ def _handle(raw_args: str, platform: str = "", session_key: str = "") -> str:
                     widget_line = f'::preview{{file="{p}"}}'
                 elif url:
                     widget_line = "board widget: " + url
-                    # Command-panel output renders as plain text (links not clickable in the
-                    # PWA panel), so keep ONE widget-link bubble per conversation, refreshed
-                    # in place on every /mykb ls instead of stacking new messages. post_message
-                    # resolves the conversation from dispatcher-bound contextvars at call time
-                    # (NOT from ctx state) — keep that property if this global is refactored.
-                    _post_or_edit_link(url, session_key or "")
                 else:
                     widget_line = ""
                 if html_only:
                     return widget_line or "mykb: no widget for this surface (set MYKB_WEB for a served page)"
                 extra = widget_line or "widget: desktop app only, or set MYKB_WEB for a served page"
-                return _board_text(tasks, files) + "\n" + extra
+                # non-desktop text output gets /mykb show tokens linked to the served widget
+                # (hash-nav opens that card expanded); the inline desktop widget needs no links
+                link_base = "" if platform == "desktop" else url
+                return _board_text(tasks, files, link_base=link_base) + "\n" + extra
             if len(args) < 2:
                 return "usage: /mykb ls | show <task-id> | att <task-id> [n|name]"
             if sub == "show":
@@ -398,53 +412,7 @@ def _handle(raw_args: str, platform: str = "", session_key: str = "") -> str:
         return f"mykb: error: {e}"
 
 
-_CTX = None  # PluginContext captured at register(); used to post markdown chat messages
-_LINK_MSGS = {}  # session_key -> PluginMessage handle: one refreshed bubble per conversation
-
-
-def _post_or_edit_link(url: str, session_key: str) -> None:
-    if _CTX is None:
-        return
-    try:
-        import logging
-        log = logging.getLogger(__name__)
-        # keep the <...> markdown destination intact even if owner config is odd
-        safe_url = (url.replace(">", "%3E").replace("<", "%3C")
-                       .replace(" ", "%20").replace("\r", "%0D").replace("\n", "%0A"))
-        text = "\U0001f4ca Board widget: [open the kanban board](<%s>) \u2014 refreshed %s UTC" % (
-            safe_url, time.strftime("%H:%M:%S", time.gmtime()))
-        if not session_key:
-            # Without a conversation key, handle reuse cannot isolate bubbles — a shared
-            # bucket would let one conversation rewrite another's message. One-shot post.
-            h0 = _CTX.post_message(text)
-            r0 = getattr(h0, "result", None)
-            if not (isinstance(r0, dict) and r0.get("ok")):
-                log.debug("mykb: widget-link post failed: %s",
-                          r0.get("error") if isinstance(r0, dict) else r0)
-            return
-        h = _LINK_MSGS.get(session_key)
-        if h is not None:
-            r = h.edit(text)  # in place; on surfaces that cannot edit this reposts and follows
-            r = getattr(r, "result", r)  # normalize handle-vs-dict shapes
-            if isinstance(r, dict) and r.get("ok"):
-                return
-        h2 = _CTX.post_message(text)
-        r2 = getattr(h2, "result", None)
-        if isinstance(r2, dict) and r2.get("ok"):
-            _LINK_MSGS[session_key] = h2
-        else:
-            # dead handle AND failed repost: drop state so the next call starts clean
-            _LINK_MSGS.pop(session_key, None)
-            log.debug("mykb: widget-link message not delivered: %s",
-                      r2.get("error") if isinstance(r2, dict) else r2)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).debug("mykb: widget-link post errored", exc_info=True)
-
-
 def register(ctx) -> None:
-    global _CTX
-    _CTX = ctx
     ctx.register_command(
         "mykb",
         handler=_handle,
