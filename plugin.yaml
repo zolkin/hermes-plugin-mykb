@@ -1,0 +1,8 @@
+name: mykb
+version: "1.0.0"
+description: "Personal kanban in chat: /mykb ls prints the board (+ clickable widget), /mykb show <id>, /mykb att <id> [n]. Runs locally, mid-turn, without an agent turn."
+author: zolkin (built by Hermes agent)
+kind: standalone
+requires_env: []
+provides_tools: []
+provides_hooks: []
