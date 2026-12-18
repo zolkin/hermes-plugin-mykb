@@ -28,6 +28,7 @@ The widget is **self-rendering**: card details (result, body, comments, event lo
 The plugin ships a backend mounted at `/api/plugins/mykb/` (gateway session-auth, like the rest of the webapp API):
 
 - `GET /api/plugins/mykb/widget` — regenerates and serves the widget as a standalone dark-themed page. This is what non-desktop surfaces link to, since the `::preview` directive only renders inside the desktop chat frame.
+  - **Hash deep-links**: appending `#<task-id>` opens the page with that card already expanded and scrolled into view (`…/widget#t_d7450b1a`). On non-desktop surfaces the board listing uses this: every `/mykb show <id>` token is a markdown link to its deep-link, so tapping a card in the text output shows the card — no chat-message postMessage/bubble machinery involved.
 
 ## Configuration
 
