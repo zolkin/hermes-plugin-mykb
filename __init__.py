@@ -11,7 +11,9 @@ text of attachments are embedded in the snapshot at build time, so expanding a c
 reading a report is pure client-side — no agent turn, no network, no auth.
 
 Registered with busy_policy="dispatch" so it runs locally while an agent turn is
-in flight — no model call, no interruption. Direct CLI fallback:
+in flight — no model call, no interruption. Composer arg tooltips complete live task ids
+for show/att (runtime _DYNAMIC_COMPLETIONS entry, needs a gateway restart to (re)register).
+Direct CLI fallback:
     python3 ~/.hermes/plugins/mykb/__init__.py ls
 """
 import json
@@ -112,7 +114,11 @@ def _detail(con, tasks, files):
     return det
 
 
-def _board_text(tasks, files, limit_done=6, link_base=""):
+def _board_text(tasks, files, limit_done=6):
+    # Card refs are BARE [task-id] tokens: typing `/mykb show ` then the id gets live composer
+    # tooltips (all cards, filters as you type), so the listing only needs the id. Markdown links
+    # were tried (v1.3) and removed — command-panel output is plain text, the link syntax only
+    # survives copy+paste as noise.
     lines = []
     by = {}
     for t in tasks:
@@ -130,12 +136,7 @@ def _board_text(tasks, files, limit_done=6, link_base=""):
         for t in show:
             mark = f" · 📄{len(files[t['id']])}" if t["id"] in files else ""
             pr = f"p{t['priority']} " if t.get("priority") else ""
-            show_cmd = f"/mykb show {t['id']}"
-            if link_base:
-                # surfaces whose text renders markdown: tapping opens the served widget with
-                # this card expanded (hash nav) instead of needing the slash command
-                show_cmd = f"[/mykb show {t['id']}](<{link_base}#{t['id']}>)"
-            lines.append(f"  {show_cmd}   {pr}{t['title']}{mark}")
+            lines.append(f"  [{t['id']}]   {pr}{t['title']}{mark}")
         if s == "done" and len(arr) > limit_done:
             lines.append(f"  … {len(arr) - limit_done} more done")
     if BOARD_WEB:
@@ -258,18 +259,24 @@ function buildDetail(card,t){
   d.events.slice(-4).forEach(e=>evWrap.appendChild(evLine(e)));
   if(d.events.length>4){const sa=el('div','showall','show '+d.events.length+' events');let open=false;sa.onclick=ev=>{ev.stopPropagation();evWrap.innerHTML='';(open?d.events.slice(-4):d.events).forEach(e=>evWrap.appendChild(evLine(e)));sa.textContent=open?('show '+d.events.length+' events'):'fewer events';open=!open}}
   box.appendChild(evWrap);
-  d.files.forEach((f,i)=>{
-    const chip=el('div','rep',f.f);
-    chip.onclick=ev=>{ev.stopPropagation();
-      const old=box.querySelector('.file[data-i="'+i+'"]');if(old){old.remove();return}
-      const v=el('div','file');v.dataset.i=i;
-      if(/\.(md|markdown)$/i.test(f.f))renderMd(v,f.t);else v.appendChild(el('pre',null,f.t||'(empty or binary)'));
-      box.appendChild(v);
-    };
-    box.appendChild(chip);
-  });
   box.onclick=ev=>ev.stopPropagation();
   card.appendChild(box);
+}
+function openFile(card,t,i){
+  // SINGLE functional chip set (on the card itself). The old design ALSO drew a duplicate
+  // chip row inside the detail and left the card-level row decorative: clicking a specific
+  // file just toggled the card, so the nearest WORKING control was the detail's first chip
+  // -> "always opens the first one" (owner report 2026-12-18). Decorative duplicates are banned.
+  if(!card.querySelector('.detail')){
+    board.querySelectorAll('.detail').forEach(d=>d.remove());
+    openId=t.id;buildDetail(card,t);
+  }
+  const box=card.querySelector('.detail');if(!box)return;
+  const old=box.querySelector('.file[data-i="'+i+'"]');if(old){old.remove();return}
+  const f=((DET[t.id]||{}).files||[])[i];if(!f)return;
+  const v=el('div','file');v.dataset.i=i;
+  if(/\.(md|markdown)$/i.test(f.f))renderMd(v,f.t);else v.appendChild(el('pre',null,f.t||'(empty or binary)'));
+  box.appendChild(v);v.scrollIntoView({block:'nearest'});
 }
 const byStatus={};DATA.forEach(t=>{(byStatus[t.status]=byStatus[t.status]||[]).push(t)});
 const doneC=(byStatus.done||[]).sort((a,b)=>(b.completed_at||0)-(a.completed_at||0));
@@ -291,7 +298,7 @@ ORDER.forEach(s=>{
     const row=el('div');const chip=el('span','chip');chip.style.background=(Object.hasOwn(PALETTE,t.tenant||'')&&PALETTE[t.tenant||'']?PALETTE[t.tenant||'']:'#888');row.appendChild(chip);row.appendChild(document.createTextNode(t.title));card.appendChild(row);
     card.appendChild(el('div','tid',t.id+(t.priority?' \u00b7 p'+t.priority:'')));
     const names=(DET[t.id]&&DET[t.id].files||[]).map(f=>f.f);
-    if(names.length){const rp=el('div','reps');names.forEach(n=>rp.appendChild(el('div','rep',n)));card.appendChild(rp)}
+    if(names.length){const rp=el('div','reps');names.forEach((n,i)=>{const ch=el('div','rep',n);ch.onclick=ev=>{ev.stopPropagation();openFile(card,t,i)};rp.appendChild(ch)});card.appendChild(rp)}
     card.onclick=()=>{
       board.querySelectorAll('.detail').forEach(d=>d.remove());
       const was=(openId===t.id); openId=null;
@@ -395,10 +402,7 @@ def _handle(raw_args: str, platform: str = "") -> str:
                 if html_only:
                     return widget_line or "mykb: no widget for this surface (set MYKB_WEB for a served page)"
                 extra = widget_line or "widget: desktop app only, or set MYKB_WEB for a served page"
-                # non-desktop text output gets /mykb show tokens linked to the served widget
-                # (hash-nav opens that card expanded); the inline desktop widget needs no links
-                link_base = "" if platform == "desktop" else url
-                return _board_text(tasks, files, link_base=link_base) + "\n" + extra
+                return _board_text(tasks, files) + "\n" + extra
             if len(args) < 2:
                 return "usage: /mykb ls | show <task-id> | att <task-id> [n|name]"
             if sub == "show":
@@ -412,6 +416,94 @@ def _handle(raw_args: str, platform: str = "") -> str:
         return f"mykb: error: {e}"
 
 
+_COMPL_TTL = 5.0
+_compl_cache = {"ts": 0.0, "ids": []}
+
+
+def _task_options():
+    """Live (id, status·title) rows for composer completion; done cards last. TTL-cached —
+    the completer fires per keystroke (same pattern as upstream's memoised /personality list)."""
+    now = time.time()
+    if now - _compl_cache["ts"] > _COMPL_TTL:
+        con = _conn()
+        try:
+            _compl_cache["ids"] = [(r["id"], "%s \u00b7 %s" % (r["status"], (r["title"] or "")[:56]))
+                                   for r in con.execute(
+                "select id,title,status from tasks "
+                "order by (completed_at is not null), priority desc, created_at desc")]
+        finally:
+            con.close()
+        _compl_cache["ts"] = now
+    return _compl_cache["ids"]
+
+
+_SUBS = (("ls", "board snapshot"), ("show", "card detail <task-id>"),
+         ("att", "attachment <task-id> [n|name]"), ("help", "usage"))
+
+
+def _mykb_completions(sub_text: str, _partial):
+    """Composer arg tooltips for /mykb: subcommand -> live task ids -> attachment picks.
+    Yields prompt_toolkit Completions replacing the word under the cursor (the same shape the
+    built-in /personality handler yields, so desktop + TUI + CLI all render it)."""
+    from prompt_toolkit.completion import Completion
+    parts = sub_text.split()
+    trailing = sub_text.endswith(" ")
+    word = "" if (trailing or not parts) else parts[-1]
+    low = word.lower()
+
+    def cands():
+        if not parts or (len(parts) == 1 and not trailing):
+            for s, meta in _SUBS:
+                if s.startswith(low):
+                    yield s, meta
+            return
+        cmd = parts[0].lower()
+        if cmd not in ("show", "att"):
+            return
+        if len(parts) <= 2 and not (cmd == "att" and len(parts) == 2 and trailing):
+            if len(parts) == 2 and cmd == "show" and trailing:  # id complete + space: nothing after
+                return
+            for tid, meta in _task_options():
+                if tid.lower().startswith(low):
+                    yield tid, meta
+            return
+        if cmd == "att" and (len(parts) == 3 and not trailing):
+            tid = parts[1]
+        elif cmd == "att" and len(parts) == 2 and trailing:
+            tid = parts[1]
+        else:
+            return
+        con = _conn()
+        try:
+            rows = con.execute("select filename from task_attachments where task_id=? order by id",
+                               (tid,)).fetchall()
+        finally:
+            con.close()
+        for i, r in enumerate(rows):
+            name = (r["filename"] or "").lower()
+            if str(i + 1).startswith(low) or name.startswith(low):
+                # insert the 1-based index (filenames may contain spaces and would split() in
+                # _handle); the tooltip meta shows which file that number picks
+                yield str(i + 1), r["filename"]
+
+    for text, meta in cands():
+        if text != low:
+            yield Completion(text, start_position=-len(word), display=text, display_meta=meta)
+
+
+def _register_completions() -> None:
+    """Surface /mykb arg tooltips in the composer. Upstream has NO plugin-facing completion API;
+    `complete.slash` -> SlashCommandCompleter reads the module-level _DYNAMIC_COMPLETIONS dict at
+    completion time, so a guarded runtime entry is the only seam. Fails soft on any upstream
+    refactor: worst case the tooltips vanish, the command itself keeps working."""
+    try:
+        from hermes_cli import commands_completion as cc
+        if isinstance(getattr(cc, "_DYNAMIC_COMPLETIONS", None), dict):
+            cc._DYNAMIC_COMPLETIONS["/mykb"] = (_mykb_completions, False)
+    except Exception:
+        pass
+
+
 def register(ctx) -> None:
     ctx.register_command(
         "mykb",
@@ -420,6 +512,7 @@ def register(ctx) -> None:
         args_hint="[ls | show <id> | att <id> [n|name]]",
         busy_policy="dispatch",
     )
+    _register_completions()
 
 
 if __name__ == "__main__":
