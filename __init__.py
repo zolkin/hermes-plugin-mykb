@@ -354,7 +354,7 @@ def _widget_url():
     return ""
 
 
-def _handle(raw_args: str, platform: str = "") -> str:
+def _handle(raw_args: str, platform: str = "", session_key: str = "") -> str:
     args = (raw_args or "").split()
     sub = args[0].lower() if args else "ls"
     try:
@@ -374,20 +374,11 @@ def _handle(raw_args: str, platform: str = "") -> str:
                 elif url:
                     widget_line = "board widget: " + url
                     # Command-panel output renders as plain text (links not clickable in the
-                    # PWA panel), so also post the link as a markdown chat message. Angle-
-                    # bracket the destination so parens/spaces in MYKB_WEB can't break the
-                    # link syntax. post_message resolves the conversation from the dispatcher-
-                    # bound contextvars at call time (NOT from ctx state) — keep that property
-                    # if this module-global is ever refactored.
-                    if _CTX is not None:
-                        try:
-                            res = _CTX.post_message("\U0001f4ca Board widget: [open the kanban board](<%s>)" % url)
-                            result = getattr(res, "result", res)
-                            if isinstance(result, dict) and result.get("ok") is False:
-                                import logging
-                                logging.getLogger(__name__).debug("mykb: widget-link message not delivered: %s", result.get("error"))
-                        except Exception:
-                            pass
+                    # PWA panel), so keep ONE widget-link bubble per conversation, refreshed
+                    # in place on every /mykb ls instead of stacking new messages. post_message
+                    # resolves the conversation from dispatcher-bound contextvars at call time
+                    # (NOT from ctx state) — keep that property if this global is refactored.
+                    _post_or_edit_link(url, session_key or "")
                 else:
                     widget_line = ""
                 if html_only:
@@ -408,6 +399,47 @@ def _handle(raw_args: str, platform: str = "") -> str:
 
 
 _CTX = None  # PluginContext captured at register(); used to post markdown chat messages
+_LINK_MSGS = {}  # session_key -> PluginMessage handle: one refreshed bubble per conversation
+
+
+def _post_or_edit_link(url: str, session_key: str) -> None:
+    if _CTX is None:
+        return
+    try:
+        import logging
+        log = logging.getLogger(__name__)
+        # keep the <...> markdown destination intact even if owner config is odd
+        safe_url = (url.replace(">", "%3E").replace("<", "%3C")
+                       .replace(" ", "%20").replace("\r", "%0D").replace("\n", "%0A"))
+        text = "\U0001f4ca Board widget: [open the kanban board](<%s>) \u2014 refreshed %s UTC" % (
+            safe_url, time.strftime("%H:%M:%S", time.gmtime()))
+        if not session_key:
+            # Without a conversation key, handle reuse cannot isolate bubbles — a shared
+            # bucket would let one conversation rewrite another's message. One-shot post.
+            h0 = _CTX.post_message(text)
+            r0 = getattr(h0, "result", None)
+            if not (isinstance(r0, dict) and r0.get("ok")):
+                log.debug("mykb: widget-link post failed: %s",
+                          r0.get("error") if isinstance(r0, dict) else r0)
+            return
+        h = _LINK_MSGS.get(session_key)
+        if h is not None:
+            r = h.edit(text)  # in place; on surfaces that cannot edit this reposts and follows
+            r = getattr(r, "result", r)  # normalize handle-vs-dict shapes
+            if isinstance(r, dict) and r.get("ok"):
+                return
+        h2 = _CTX.post_message(text)
+        r2 = getattr(h2, "result", None)
+        if isinstance(r2, dict) and r2.get("ok"):
+            _LINK_MSGS[session_key] = h2
+        else:
+            # dead handle AND failed repost: drop state so the next call starts clean
+            _LINK_MSGS.pop(session_key, None)
+            log.debug("mykb: widget-link message not delivered: %s",
+                      r2.get("error") if isinstance(r2, dict) else r2)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).debug("mykb: widget-link post errored", exc_info=True)
 
 
 def register(ctx) -> None:
