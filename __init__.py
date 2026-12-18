@@ -444,51 +444,58 @@ _SUBS = (("ls", "board snapshot"), ("show", "card detail <task-id>"),
 def _mykb_completions(sub_text: str, _partial):
     """Composer arg tooltips for /mykb: subcommand -> live task ids -> attachment picks.
     Yields prompt_toolkit Completions replacing the word under the cursor (the same shape the
-    built-in /personality handler yields, so desktop + TUI + CLI all render it)."""
-    from prompt_toolkit.completion import Completion
-    parts = sub_text.split()
-    trailing = sub_text.endswith(" ")
-    word = "" if (trailing or not parts) else parts[-1]
-    low = word.lower()
+    built-in /personality handler yields, so desktop + TUI + CLI all render it).
+    MUST NEVER RAISE: commands_completion yields handlers from without containment (upstream's
+    own handlers are @_quiet-wrapped) — so candidates are MATERIALIZED inside a try, and only
+    the pure Completion construction happens outside. Containment cost: a DB hiccup shows no
+    tooltips, nothing else (review BLOCK finding 1, 2026-12-18)."""
+    try:
+        from prompt_toolkit.completion import Completion
+        parts = sub_text.split()
+        trailing = sub_text.endswith(" ")
+        word = "" if (trailing or not parts) else parts[-1]
+        low = word.lower()
 
-    def cands():
-        if not parts or (len(parts) == 1 and not trailing):
-            for s, meta in _SUBS:
-                if s.startswith(low):
-                    yield s, meta
-            return
-        cmd = parts[0].lower()
-        if cmd not in ("show", "att"):
-            return
-        if len(parts) <= 2 and not (cmd == "att" and len(parts) == 2 and trailing):
-            if len(parts) == 2 and cmd == "show" and trailing:  # id complete + space: nothing after
+        def cands():
+            if not parts or (len(parts) == 1 and not trailing):
+                for s, meta in _SUBS:
+                    if s.startswith(low):
+                        yield s, meta
                 return
-            for tid, meta in _task_options():
-                if tid.lower().startswith(low):
-                    yield tid, meta
-            return
-        if cmd == "att" and (len(parts) == 3 and not trailing):
-            tid = parts[1]
-        elif cmd == "att" and len(parts) == 2 and trailing:
-            tid = parts[1]
-        else:
-            return
-        con = _conn()
-        try:
-            rows = con.execute("select filename from task_attachments where task_id=? order by id",
-                               (tid,)).fetchall()
-        finally:
-            con.close()
-        for i, r in enumerate(rows):
-            name = (r["filename"] or "").lower()
-            if str(i + 1).startswith(low) or name.startswith(low):
-                # insert the 1-based index (filenames may contain spaces and would split() in
-                # _handle); the tooltip meta shows which file that number picks
-                yield str(i + 1), r["filename"]
+            cmd = parts[0].lower()
+            if cmd not in ("show", "att"):
+                return
+            if len(parts) <= 2 and not (cmd == "att" and len(parts) == 2 and trailing):
+                if len(parts) == 2 and cmd == "show" and trailing:  # id complete + space: nothing after
+                    return
+                for tid, meta in _task_options():
+                    if tid.lower().startswith(low):
+                        yield tid, meta
+                return
+            if cmd == "att" and (len(parts) == 3 and not trailing):
+                tid = parts[1]
+            elif cmd == "att" and len(parts) == 2 and trailing:
+                tid = parts[1]
+            else:
+                return
+            con = _conn()
+            try:
+                rows = con.execute("select filename from task_attachments where task_id=? order by id",
+                                   (tid,)).fetchall()
+            finally:
+                con.close()
+            for i, r in enumerate(rows):
+                name = (r["filename"] or "").lower()
+                if str(i + 1).startswith(low) or name.startswith(low):
+                    # insert the 1-based index (filenames may contain spaces and would split() in
+                    # _handle); the tooltip meta shows which file that number picks
+                    yield str(i + 1), r["filename"]
 
-    for text, meta in cands():
-        if text != low:
-            yield Completion(text, start_position=-len(word), display=text, display_meta=meta)
+        out = [(text, meta) for text, meta in cands() if text != low]
+    except Exception:
+        return
+    for text, meta in out:
+        yield Completion(text, start_position=-len(word), display=text, display_meta=meta)
 
 
 def _register_completions() -> None:

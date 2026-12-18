@@ -143,6 +143,45 @@ def t_completions_stages():
         sys.modules.update(saved)
 
 
+def t_completions_never_raise():
+    # ship-review BLOCK finding (2026-12-18): commands_completion yields handlers WITHOUT
+    # containment — a DB error escaping the generator would produce per-keystroke RPC errors.
+    import types as _t
+    comps = _t.ModuleType("prompt_toolkit.completion")
+
+    class Completion:
+        def __init__(self, text, start_position=0, display=None, display_meta=None):
+            self.text, self.start_position = text, start_position
+
+    comps.Completion = Completion
+    pt = _t.ModuleType("prompt_toolkit"); pt.completion = comps
+    saved = dict(sys.modules)
+    sys.modules["prompt_toolkit"] = pt
+    sys.modules["prompt_toolkit.completion"] = comps
+    good = m._conn
+
+    def boom():
+        raise RuntimeError("no kanban board db found")
+    try:
+        for stage in ("", "show t_", "att t_aaa ", "att t_aaa 2"):
+            m._conn = boom
+            m._compl_cache.update(ts=0.0, ids=[])          # force TTL miss -> real _conn call
+            # subcommand stage needs no DB (yields its list); every DB-backed stage yields NOTHING
+            got = [c.text for c in m._mykb_completions(stage, stage)]
+            assert got == (["ls", "show", "att", "help"] if stage == "" else []), (stage, got)
+        # att-stage DB error (ids cached, attachment query raises):
+        m._conn = good
+        m._mykb_completions("att t_aaa ", "")              # warm the id cache
+        def boom2():
+            raise RuntimeError("db down")
+        m._conn = boom2
+        assert list(m._mykb_completions("att t_aaa ", "att t_aaa ")) == []
+    finally:
+        m._conn = good
+        m._compl_cache.update(ts=0.0, ids=[])
+        sys.modules.clear(); sys.modules.update(saved)
+
+
 def t_register_completions_guarded():
     class Boom:  # module without the dict -> silent no-op, no exception
         pass
